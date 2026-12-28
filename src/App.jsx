@@ -1,0 +1,714 @@
+
+import { useEffect, useState } from 'react'
+import './App.css'
+import 'leaflet/dist/leaflet.css'
+import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from 'react-leaflet'
+import L from 'leaflet'
+
+import { auth, googleProvider, db } from './firebase'
+
+import {
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  onAuthStateChanged,
+  signOut
+} from 'firebase/auth'
+
+import {
+  doc,
+  getDoc,
+  onSnapshot,
+  collection,
+  query,
+  orderBy,
+  limit
+} from 'firebase/firestore'
+
+const timestampToMillis = (timestamp) => {
+  if (!timestamp) return null
+  if (typeof timestamp.toMillis === 'function') return timestamp.toMillis()
+  if (typeof timestamp.toDate === 'function') return timestamp.toDate().getTime()
+  if (typeof timestamp === 'number') {
+    return timestamp < 100000000000 ? timestamp * 1000 : timestamp
+  }
+  if (typeof timestamp === 'string') {
+    const parsed = Date.parse(timestamp)
+    return Number.isNaN(parsed) ? null : parsed
+  }
+  if (timestamp instanceof Date) return timestamp.getTime()
+  if (typeof timestamp.seconds === 'number') {
+    return timestamp.seconds * 1000 + Math.floor((timestamp.nanoseconds || 0) / 1000000)
+  }
+  return null
+}
+
+const formatTimestamp = (timestamp, options) => {
+  const millis = timestampToMillis(timestamp)
+  if (millis === null) return 'Time unavailable'
+  return new Intl.DateTimeFormat(undefined, options).format(new Date(millis))
+}
+
+const validCoordinate = (value) =>
+  value !== null && value !== undefined && Number.isFinite(Number(value))
+
+const FitMapPoints = ({ points }) => {
+  const map = useMap()
+
+  useEffect(() => {
+    if (points.length === 0) return
+    if (points.length === 1) {
+      map.setView(points[0], 15)
+      return
+    }
+    map.fitBounds(points, { padding: [35, 35], maxZoom: 16 })
+  }, [map, points])
+
+  return null
+}
+
+const createMarkerIcon = (selected = false) =>
+  L.divIcon({
+    className: 'smartguard-map-marker-wrap',
+    html: `<span class="smartguard-map-marker${selected ? ' selected' : ''}"></span>`,
+    iconSize: selected ? [24, 24] : [18, 18],
+    iconAnchor: selected ? [12, 12] : [9, 9]
+  })
+
+function App() {
+  const [user, setUser] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loginError, setLoginError] = useState('')
+  const [deviceId, setDeviceId] = useState(null)
+  const [location, setLocation] = useState(null)
+  const [history, setHistory] = useState([])
+  const [dashboardStatus, setDashboardStatus] = useState('Checking device...')
+  const [historyFilter, setHistoryFilter] = useState('all')
+  const [selectedHistoryId, setSelectedHistoryId] = useState(null)
+
+  // AUTHENTICATION
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser)
+      setLoading(false)
+    })
+
+    return () => unsubscribe()
+  }, [])
+
+  useEffect(() => {
+    let active = true
+
+    getRedirectResult(auth)
+      .then((result) => {
+        if (active && result?.user) {
+          setUser(result.user)
+          setLoading(false)
+          setLoginError('')
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          console.error(error)
+          setLoginError(error.message)
+        }
+      })
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // GOOGLE LOGIN
+  const handleGoogleLogin = async () => {
+    try {
+      setLoginError('')
+      await signInWithPopup(auth, googleProvider)
+    } catch (error) {
+      console.error(error)
+      const popupFallbackCodes = [
+        'auth/popup-blocked',
+        'auth/popup-blocked-by-browser',
+        'auth/popup-closed-by-user',
+        'auth/cancelled-popup-request',
+        'auth/operation-not-supported-in-this-environment'
+      ]
+
+      if (popupFallbackCodes.includes(error.code)) {
+        setLoginError('Opening Google sign-in in this page...')
+        await signInWithRedirect(auth, googleProvider)
+        return
+      }
+
+      if (error.code === 'auth/unauthorized-domain') {
+        setLoginError(
+          'This local address is not authorized by Firebase. Open http://localhost:5173/#login, or add the exact app origin to Firebase Authentication → Settings → Authorized domains.'
+        )
+        return
+      }
+
+      if (error.code?.startsWith('auth/api-key-not-valid')) {
+        setLoginError(
+          'Google sign-in is unavailable because the Firebase web API key is invalid or restricted. Update the Firebase web configuration in src/firebase.js, then try again.'
+        )
+        return
+      }
+
+      setLoginError(error.message)
+    }
+  }
+
+  // LOGOUT
+  const handleLogout = async () => {
+    await signOut(auth)
+    setLocation(null)
+    setHistory([])
+    setDeviceId(null)
+  }
+
+  // LOAD DEVICE AND LOCATION DATA
+  useEffect(() => {
+    if (!user) return
+
+    let unsubscribeLocation = null
+    let unsubscribeHistory = null
+    let active = true
+
+    const loadDevice = async () => {
+      try {
+        setDashboardStatus('Connecting to your device...')
+
+        // The Android app will save its device ID here.
+        const userRef = doc(db, 'users', user.uid)
+        const userSnapshot = await getDoc(userRef)
+
+        if (!active) return
+
+        if (!userSnapshot.exists() || !userSnapshot.data().deviceId) {
+          setDashboardStatus(
+            'Device registration is pending. Open SmartGuard on your phone and refresh this dashboard.'
+          )
+          return
+        }
+
+        const currentDeviceId = userSnapshot.data().deviceId
+        setDeviceId(currentDeviceId)
+
+        const deviceRef = doc(
+          db,
+          'users',
+          user.uid,
+          'devices',
+          currentDeviceId
+        )
+
+        const latestRef = doc(
+          deviceRef,
+          'locations',
+          'latest'
+        )
+
+        unsubscribeLocation = onSnapshot(
+          latestRef,
+          (snapshot) => {
+            if (!active) return
+
+            if (snapshot.exists()) {
+              setLocation(snapshot.data())
+              setDashboardStatus('Device location received')
+            } else {
+              setLocation(null)
+              setDashboardStatus('Waiting for the first location update')
+            }
+          },
+          (error) => {
+            console.error(error)
+            setDashboardStatus('Unable to load device location')
+          }
+        )
+
+        const historyRef = collection(
+          deviceRef,
+          'location_history'
+        )
+
+        const historyQuery = query(
+          historyRef,
+          orderBy('recordedAt', 'desc'),
+          limit(50)
+        )
+
+        unsubscribeHistory = onSnapshot(
+          historyQuery,
+          (snapshot) => {
+            if (!active) return
+            setHistory(
+              snapshot.docs.map((item) => ({
+                id: item.id,
+                ...item.data()
+              }))
+            )
+          },
+          (error) => {
+            console.error(error)
+          }
+        )
+      } catch (error) {
+        console.error(error)
+        setDashboardStatus('Error connecting to Firebase')
+      }
+    }
+
+    loadDevice()
+
+    return () => {
+      active = false
+      if (unsubscribeLocation) unsubscribeLocation()
+      if (unsubscribeHistory) unsubscribeHistory()
+    }
+  }, [user])
+
+  const formatTime = (timestamp) =>
+    formatTimestamp(timestamp, {
+      dateStyle: 'medium',
+      timeStyle: 'short'
+    })
+
+  const historyWithCoordinates = history
+    .filter((item) => validCoordinate(item.latitude) && validCoordinate(item.longitude))
+    .map((item) => ({
+      ...item,
+      latitude: Number(item.latitude),
+      longitude: Number(item.longitude)
+    }))
+
+  const isInFilter = (item, filter) => {
+    const millis = timestampToMillis(item.recordedAt)
+    if (millis === null) return filter === 'all'
+
+    const now = new Date()
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    const startOfTomorrow = new Date(startOfToday)
+    startOfTomorrow.setDate(startOfTomorrow.getDate() + 1)
+    const startOfYesterday = new Date(startOfToday)
+    startOfYesterday.setDate(startOfYesterday.getDate() - 1)
+
+    if (filter === 'today') return millis >= startOfToday.getTime() && millis < startOfTomorrow.getTime()
+    if (filter === 'yesterday') return millis >= startOfYesterday.getTime() && millis < startOfToday.getTime()
+    if (filter === 'week') return millis >= now.getTime() - 7 * 24 * 60 * 60 * 1000
+    return true
+  }
+
+  const filteredHistory = historyWithCoordinates
+    .filter((item) => isInFilter(item, historyFilter))
+    .sort((a, b) => (timestampToMillis(a.recordedAt) || 0) - (timestampToMillis(b.recordedAt) || 0))
+
+  const chronologicalHistory = filteredHistory
+  const mapPoints = chronologicalHistory.map((item) => [item.latitude, item.longitude])
+  const accuracies = historyWithCoordinates
+    .map((item) => Number(item.accuracy))
+    .filter((accuracy) => Number.isFinite(accuracy))
+  const bestAccuracy = accuracies.length ? Math.min(...accuracies) : null
+  const latestHistory = historyWithCoordinates
+    .map((item) => ({ item, millis: timestampToMillis(item.recordedAt) || 0 }))
+    .sort((a, b) => b.millis - a.millis)[0]?.item
+  const isDuplicateReading = (item) =>
+    historyWithCoordinates.some((other) =>
+      other.id !== item.id &&
+      other.latitude === item.latitude &&
+      other.longitude === item.longitude &&
+      timestampToMillis(other.recordedAt) === timestampToMillis(item.recordedAt)
+    )
+
+  if (loading) {
+    return <main className="app"><h2>Loading SmartGuard...</h2></main>
+  }
+
+  return (
+    <main className="app">
+
+      <nav className="navbar">
+        <a className="brand" href="#">
+          <span className="brand-icon">S</span>
+          <span>SmartGuard</span>
+        </a>
+
+        {user ? (
+          <div className="nav-links">
+            <span>{user.email}</span>
+            <button className="nav-button" onClick={handleLogout}>
+              Sign out
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="nav-links">
+              <a href="#features">Features</a>
+              <a href="#how-it-works">How it works</a>
+              <a href="#security">Security</a>
+            </div>
+            <a href="#login" className="nav-button">Sign in</a>
+          </>
+        )}
+      </nav>
+
+      {!user ? (
+        <>
+          <section className="hero">
+            <div className="hero-content">
+              <div className="eyebrow">
+                <span className="live-dot" />
+                YOUR PERSONAL PHONE SECURITY SYSTEM
+              </div>
+
+              <h1>
+                Your phone.<br />
+                Your security.<br />
+                <span>Your peace of mind.</span>
+              </h1>
+
+              <p>
+                SmartGuard helps you locate your device, view its location
+                history and stay informed when your phone goes missing.
+              </p>
+
+              <div className="hero-actions">
+                <a href="#login" className="primary-button">
+                  Get started <span>→</span>
+                </a>
+                <a href="#features" className="secondary-button">
+                  Explore features
+                </a>
+              </div>
+
+              <div className="trust-note">
+                <span>✓</span> Secure device access
+                <span>✓</span> Location history
+              </div>
+            </div>
+
+            <div className="hero-visual">
+              <div className="glow" />
+              <div className="security-card">
+                <div className="card-top">
+                  <span>DEVICE OVERVIEW</span>
+                  <span className="status"><i /> PROTECTED</span>
+                </div>
+
+                <div className="phone-art">
+                  <div className="phone">
+                    <div className="phone-camera" />
+                    <div className="phone-screen">
+                      <div className="screen-shield">◆</div>
+                      <strong>SmartGuard</strong>
+                      <small>Your device is protected</small>
+                      <div className="screen-line" />
+                      <div className="screen-line short" />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="device-info">
+                  <div>
+                    <small>DEVICE STATUS</small>
+                    <strong>Tracking enabled</strong>
+                  </div>
+                  <span className="tracking-dot" />
+                </div>
+
+                <div className="location-preview">
+                  <span className="location-icon">⌖</span>
+                  <div>
+                    <small>LOCATION SERVICES</small>
+                    <strong>Ready to locate your device</strong>
+                  </div>
+                </div>
+              </div>
+              <div className="floating-badge">✦ Smart protection</div>
+            </div>
+          </section>
+
+          <section className="stats">
+            <div><strong>24/7</strong><span>Device monitoring support</span></div>
+            <div><strong>GPS</strong><span>Location tracking</span></div>
+            <div><strong>Secure</strong><span>Owner-only access</span></div>
+          </section>
+
+          <section className="features" id="features">
+            <div className="section-heading">
+              <span>SMARTGUARD FEATURES</span>
+              <h2>Stay connected to your device.</h2>
+              <p>Useful tools to help you find and monitor your phone.</p>
+            </div>
+
+            <div className="feature-grid">
+              <article className="feature-card">
+                <div className="feature-icon">⌖</div>
+                <h3>Device Location</h3>
+                <p>View the latest location received from your phone.</p>
+              </article>
+
+              <article className="feature-card">
+                <div className="feature-icon">◷</div>
+                <h3>Location History</h3>
+                <p>Review previously recorded location updates.</p>
+              </article>
+
+              <article className="feature-card">
+                <div className="feature-icon">⬡</div>
+                <h3>Secure Access</h3>
+                <p>Access your device through your authenticated account.</p>
+              </article>
+            </div>
+          </section>
+
+          <section className="login-section" id="login">
+            <div className="login-card">
+              <div className="login-symbol">S</div>
+              <span className="login-label">WELCOME TO SMARTGUARD</span>
+              <h2>Your device, one step away.</h2>
+              <p>Sign in to access your personal device dashboard.</p>
+
+              <button
+                className="google-button"
+                type="button"
+                onClick={handleGoogleLogin}
+              >
+                <span className="google-g">G</span>
+                Continue with Google
+              </button>
+
+              {loginError && (
+                <p className="login-note">{loginError}</p>
+              )}
+            </div>
+          </section>
+
+          <footer id="security">
+            <a className="brand footer-brand" href="#">
+              <span className="brand-icon">S</span> SmartGuard
+            </a>
+            <span>Personal device security and recovery.</span>
+            <span>© 2026 SmartGuard</span>
+          </footer>
+        </>
+      ) : (
+        <section className="smart-dashboard">
+          <header className="dashboard-heading">
+            <div>
+              <span>SMARTGUARD CONTROL CENTER</span>
+              <h1>GPS Tracking Dashboard</h1>
+              <p>Signed in as {user.email}</p>
+            </div>
+            <div className="dashboard-status">
+              <span className="live-dot" />
+              {dashboardStatus}
+            </div>
+          </header>
+
+          <section className="tracking-overview">
+            <article className="live-location-card">
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">LIVE DEVICE</span>
+                  <h2>Current Location</h2>
+                </div>
+                <span className="live-badge">Live</span>
+              </div>
+              {location ? (
+                <>
+                  <div className="live-coordinate">
+                    <span>{Number(location.latitude).toFixed(6)}</span>
+                    <small>Latitude</small>
+                  </div>
+                  <div className="live-coordinate">
+                    <span>{Number(location.longitude).toFixed(6)}</span>
+                    <small>Longitude</small>
+                  </div>
+                  <div className="live-meta">
+                    <span>Accuracy ±{location.accuracy} m</span>
+                    <span>{formatTime(location.recordedAt)}</span>
+                  </div>
+                  <a
+                    className="map-button"
+                    href={`https://www.google.com/maps?q=${location.latitude},${location.longitude}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open live location
+                  </a>
+                </>
+              ) : (
+                <p className="empty-copy">Waiting for your phone to send its first location.</p>
+              )}
+            </article>
+
+            <article className="device-card">
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">DEVICE</span>
+                  <h2>Device Information</h2>
+                </div>
+              </div>
+              <dl className="device-details">
+                <div><dt>Account</dt><dd>{user.email}</dd></div>
+                <div><dt>Device ID</dt><dd>{deviceId || 'Not registered yet'}</dd></div>
+                <div><dt>Connection</dt><dd>{dashboardStatus}</dd></div>
+              </dl>
+              <p className="device-note">
+                Location updates depend on the phone being powered on, tracking enabled and network connectivity.
+              </p>
+            </article>
+          </section>
+
+          <section className="history-summary" aria-label="Location history summary">
+            <article>
+              <span>Total records</span>
+              <strong>{historyWithCoordinates.length}</strong>
+              <small>Available readings</small>
+            </article>
+            <article>
+              <span>Latest location</span>
+              <strong>{latestHistory ? `${latestHistory.latitude.toFixed(4)}, ${latestHistory.longitude.toFixed(4)}` : 'Unavailable'}</strong>
+              <small>{latestHistory ? formatTime(latestHistory.recordedAt) : 'No readings yet'}</small>
+            </article>
+            <article>
+              <span>Best GPS accuracy</span>
+              <strong>{bestAccuracy === null ? 'Unavailable' : `±${bestAccuracy} m`}</strong>
+              <small>Lowest recorded accuracy value</small>
+            </article>
+            <article>
+              <span>Last updated</span>
+              <strong>{latestHistory ? formatTimestamp(latestHistory.recordedAt, { timeStyle: 'short' }) : 'Unavailable'}</strong>
+              <small>{latestHistory ? formatTimestamp(latestHistory.recordedAt, { dateStyle: 'medium' }) : 'No readings yet'}</small>
+            </article>
+          </section>
+
+          <section className="history-workspace">
+            <div className="history-toolbar">
+              <div>
+                <span className="panel-kicker">LOCATION HISTORY</span>
+                <h2>Recorded Route</h2>
+              </div>
+              <div className="history-filters" aria-label="Filter location history">
+                {[
+                  ['today', 'Today'],
+                  ['yesterday', 'Yesterday'],
+                  ['week', 'Last 7 days'],
+                  ['all', 'All records']
+                ].map(([value, label]) => (
+                  <button
+                    type="button"
+                    key={value}
+                    className={historyFilter === value ? 'active' : ''}
+                    onClick={() => setHistoryFilter(value)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="tracking-content">
+              <article className="route-map-card">
+                <div className="map-header">
+                  <div>
+                    <h3>Route Map</h3>
+                    <p>{chronologicalHistory.length} points in selected range</p>
+                  </div>
+                  <span className="map-legend"><i /> Recorded route</span>
+                </div>
+                {mapPoints.length ? (
+                  <MapContainer
+                    center={mapPoints[0]}
+                    zoom={13}
+                    scrollWheelZoom
+                    className="route-map"
+                  >
+                    <TileLayer
+                      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                    />
+                    <FitMapPoints points={mapPoints} />
+                    {mapPoints.length > 1 && (
+                      <Polyline positions={mapPoints} pathOptions={{ color: '#55d8c4', weight: 4, opacity: 0.85 }} />
+                    )}
+                    {chronologicalHistory.map((item) => (
+                      <Marker
+                        key={item.id}
+                        position={[item.latitude, item.longitude]}
+                        icon={createMarkerIcon(selectedHistoryId === item.id)}
+                        eventHandlers={{ click: () => setSelectedHistoryId(item.id) }}
+                      >
+                        <Popup>
+                          {formatTime(item.recordedAt)}<br />
+                          Accuracy ±{item.accuracy} m
+                        </Popup>
+                      </Marker>
+                    ))}
+                  </MapContainer>
+                ) : (
+                  <div className="map-empty">No recorded points match this filter.</div>
+                )}
+              </article>
+
+              <article className="history-timeline-card">
+                <div className="timeline-heading">
+                  <div>
+                    <h3>Location Timeline</h3>
+                    <p>Oldest to newest</p>
+                  </div>
+                  <span>{chronologicalHistory.length} records</span>
+                </div>
+                {chronologicalHistory.length === 0 ? (
+                  <p className="empty-copy">No location history is available for this range.</p>
+                ) : (
+                  <div className="history-timeline">
+                    {chronologicalHistory.map((item) => (
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        className={`history-timeline-item${selectedHistoryId === item.id ? ' selected' : ''}`}
+                        key={item.id}
+                        onClick={() => setSelectedHistoryId(item.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' || event.key === ' ') setSelectedHistoryId(item.id)
+                        }}
+                      >
+                        <span className="timeline-node" />
+                        <div className="timeline-content">
+                          <div className="timeline-time">
+                            <strong>{formatTimestamp(item.recordedAt, { dateStyle: 'medium' })}</strong>
+                            <span>{formatTimestamp(item.recordedAt, { timeStyle: 'short' })}</span>
+                          </div>
+                          <div className="coordinate-grid">
+                            <span><small>LAT</small>{item.latitude.toFixed(6)}</span>
+                            <span><small>LNG</small>{item.longitude.toFixed(6)}</span>
+                          </div>
+                          <div className="timeline-meta">
+                            <span>±{item.accuracy} m accuracy</span>
+                            {isDuplicateReading(item) && <em>Repeated reading</em>}
+                            <a
+                              href={`https://www.google.com/maps?q=${item.latitude},${item.longitude}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(event) => event.stopPropagation()}
+                            >
+                              View on Google Maps
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </article>
+            </div>
+          </section>
+        </section>
+      )}
+    </main>
+  )
+}
+
+export default App
