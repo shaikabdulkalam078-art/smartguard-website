@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import './App.css'
 import 'leaflet/dist/leaflet.css'
+
 import {
   MapContainer,
   Marker,
@@ -10,12 +11,11 @@ import {
   TileLayer,
   useMap
 } from 'react-leaflet'
-import L from 'leaflet'
 
+import L from 'leaflet'
 import { auth, googleProvider, db } from './firebase'
 
 import {
-  signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
   onAuthStateChanged,
@@ -32,7 +32,10 @@ import {
   limit
 } from 'firebase/firestore'
 
-// Convert Firebase timestamps and other date formats into milliseconds.
+// =====================================
+// DATE AND LOCATION HELPERS
+// =====================================
+
 const timestampToMillis = (timestamp) => {
   if (!timestamp) return null
 
@@ -81,7 +84,6 @@ const validCoordinate = (value) =>
   value !== undefined &&
   Number.isFinite(Number(value))
 
-// Format GPS accuracy neatly.
 const formatAccuracy = (value) => {
   const accuracy = Number(value)
 
@@ -90,7 +92,6 @@ const formatAccuracy = (value) => {
     : 'Accuracy unavailable'
 }
 
-// Accuracy categories are approximate display guidance.
 const accuracyLabel = (value) => {
   const accuracy = Number(value)
 
@@ -104,7 +105,10 @@ const accuracyLabel = (value) => {
   return 'Poor'
 }
 
-// Automatically adjust the map to show recorded locations.
+// =====================================
+// MAP COMPONENTS
+// =====================================
+
 const FitMapPoints = ({ points }) => {
   const map = useMap()
 
@@ -133,6 +137,39 @@ const createMarkerIcon = (selected = false) =>
     iconAnchor: selected ? [12, 12] : [9, 9]
   })
 
+// =====================================
+// FIREBASE AUTH ERROR MESSAGES
+// =====================================
+
+const getAuthErrorMessage = (error) => {
+  switch (error?.code) {
+    case 'auth/unauthorized-domain':
+      return 'This website domain is not authorized in Firebase Authentication. Check Authorized domains.'
+
+    case 'auth/operation-not-allowed':
+      return 'Google sign-in is not enabled. Enable Google in Firebase Authentication → Sign-in method.'
+
+    case 'auth/network-request-failed':
+      return 'Network error. Check your internet connection and try again.'
+
+    case 'auth/popup-blocked':
+      return 'The browser blocked the sign-in window. Please allow redirects and try again.'
+
+    case 'auth/too-many-requests':
+      return 'Too many sign-in attempts. Please wait and try again.'
+
+    case 'auth/invalid-api-key':
+      return 'The Firebase API key is invalid. Check src/firebase.js.'
+
+    default:
+      return error?.message || 'Google sign-in failed. Please try again.'
+  }
+}
+
+// =====================================
+// MAIN APP
+// =====================================
+
 function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -141,13 +178,18 @@ function App() {
   const [location, setLocation] = useState(null)
   const [deviceHealth, setDeviceHealth] = useState(null)
   const [history, setHistory] = useState([])
+
   const [dashboardStatus, setDashboardStatus] =
     useState('Checking device...')
+
   const [historyFilter, setHistoryFilter] = useState('all')
   const [selectedHistoryId, setSelectedHistoryId] = useState(null)
   const [clockNow, setClockNow] = useState(Date.now())
 
-  // Refresh status calculations every 15 seconds.
+  // =====================================
+  // REFRESH STATUS EVERY 15 SECONDS
+  // =====================================
+
   useEffect(() => {
     const timer = window.setInterval(() => {
       setClockNow(Date.now())
@@ -156,33 +198,48 @@ function App() {
     return () => window.clearInterval(timer)
   }, [])
 
-  // FIREBASE AUTHENTICATION
+  // =====================================
+  // FIREBASE AUTH STATE
+  // =====================================
+
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser)
-      setLoading(false)
-    })
+    const unsubscribe = onAuthStateChanged(
+      auth,
+      (currentUser) => {
+        setUser(currentUser)
+        setLoading(false)
+      },
+      (error) => {
+        console.error('Authentication state error:', error)
+        setLoginError(getAuthErrorMessage(error))
+        setLoading(false)
+      }
+    )
 
     return () => unsubscribe()
   }, [])
 
-  // Handle Google redirect sign-in.
+  // =====================================
+  // HANDLE GOOGLE REDIRECT RESULT
+  // =====================================
+
   useEffect(() => {
     let active = true
 
     getRedirectResult(auth)
       .then((result) => {
-        if (active && result?.user) {
+        if (!active) return
+
+        if (result?.user) {
           setUser(result.user)
-          setLoading(false)
           setLoginError('')
         }
       })
       .catch((error) => {
-        if (active) {
-          console.error(error)
-          setLoginError(error.message)
-        }
+        if (!active) return
+
+        console.error('Google redirect result error:', error)
+        setLoginError(getAuthErrorMessage(error))
       })
 
     return () => {
@@ -190,62 +247,53 @@ function App() {
     }
   }, [])
 
-  // GOOGLE LOGIN
+  // =====================================
+  // GOOGLE LOGIN - REDIRECT METHOD
+  // =====================================
+
   const handleGoogleLogin = async () => {
     try {
       setLoginError('')
-      await signInWithPopup(auth, googleProvider)
+
+      googleProvider.setCustomParameters({
+        prompt: 'select_account'
+      })
+
+      await signInWithRedirect(auth, googleProvider)
+
     } catch (error) {
-      console.error(error)
-
-      const popupFallbackCodes = [
-        'auth/popup-blocked',
-        'auth/popup-blocked-by-browser',
-        'auth/popup-closed-by-user',
-        'auth/cancelled-popup-request',
-        'auth/operation-not-supported-in-this-environment'
-      ]
-
-      if (popupFallbackCodes.includes(error.code)) {
-        setLoginError('Opening Google sign-in in this page...')
-        await signInWithRedirect(auth, googleProvider)
-        return
-      }
-
-      if (error.code === 'auth/unauthorized-domain') {
-        setLoginError(
-          'This local address is not authorized by Firebase. Add the exact app origin to Firebase Authentication → Settings → Authorized domains.'
-        )
-        return
-      }
-
-      if (error.code?.startsWith('auth/api-key-not-valid')) {
-        setLoginError(
-          'The Firebase web API key is invalid or restricted. Check src/firebase.js.'
-        )
-        return
-      }
-
-      setLoginError(error.message)
+      console.error('Google login failed:', error)
+      setLoginError(getAuthErrorMessage(error))
     }
   }
 
+  // =====================================
   // LOGOUT
+  // =====================================
+
   const handleLogout = async () => {
     try {
       await signOut(auth)
+
       setLocation(null)
       setDeviceHealth(null)
       setHistory([])
       setDeviceId(null)
       setSelectedHistoryId(null)
       setDashboardStatus('Checking device...')
+      setLoginError('')
+
     } catch (error) {
       console.error('Logout failed:', error)
+      setLoginError(getAuthErrorMessage(error))
     }
   }
 
-  // LOAD DEVICE, LOCATION, HEALTH AND HISTORY
+  // =====================================
+  // LOAD DEVICE, LOCATION, HEALTH
+  // AND LOCATION HISTORY
+  // =====================================
+
   useEffect(() => {
     if (!user) return
 
@@ -271,9 +319,11 @@ function App() {
           setLocation(null)
           setDeviceHealth(null)
           setHistory([])
+
           setDashboardStatus(
             'Device registration is pending. Open SmartGuard on your phone and refresh this dashboard.'
           )
+
           return
         }
 
@@ -289,6 +339,7 @@ function App() {
         )
 
         // LATEST LOCATION LISTENER
+
         const latestRef = doc(
           deviceRef,
           'locations',
@@ -305,6 +356,7 @@ function App() {
               setDashboardStatus('Device location received')
             } else {
               setLocation(null)
+
               setDashboardStatus(
                 'Waiting for the first location update'
               )
@@ -317,6 +369,7 @@ function App() {
         )
 
         // DEVICE HEALTH LISTENER
+
         const healthRef = doc(
           deviceRef,
           'health',
@@ -337,11 +390,14 @@ function App() {
           (error) => {
             console.error('Device health listener failed:', error)
 
-            if (active) setDeviceHealth(null)
+            if (active) {
+              setDeviceHealth(null)
+            }
           }
         )
 
         // LOCATION HISTORY LISTENER
+
         const historyRef = collection(
           deviceRef,
           'location_history'
@@ -369,9 +425,13 @@ function App() {
             console.error('History listener failed:', error)
           }
         )
+
       } catch (error) {
-        console.error(error)
-        setDashboardStatus('Error connecting to Firebase')
+        console.error('Device loading failed:', error)
+
+        setDashboardStatus(
+          'Error connecting to Firebase'
+        )
       }
     }
 
@@ -386,13 +446,20 @@ function App() {
     }
   }, [user])
 
+  // =====================================
+  // DATE FORMATTING
+  // =====================================
+
   const formatTime = (timestamp) =>
     formatTimestamp(timestamp, {
       dateStyle: 'medium',
       timeStyle: 'short'
     })
 
+  // =====================================
   // DEVICE HEALTH STATUS
+  // =====================================
+
   const healthLastSeenMillis =
     timestampToMillis(deviceHealth?.lastSeenAt)
 
@@ -406,7 +473,10 @@ function App() {
       ? 'Online'
       : 'Offline'
 
-  // Latest location freshness.
+  // =====================================
+  // LATEST LOCATION FRESHNESS
+  // =====================================
+
   const locationLastUpdatedMillis =
     timestampToMillis(location?.recordedAt)
 
@@ -427,7 +497,10 @@ function App() {
 
   const batteryValue = Number(deviceHealth?.batteryPercent)
 
+  // =====================================
   // LOCATION HISTORY DATA
+  // =====================================
+
   const historyWithCoordinates = history
     .filter(
       (item) =>
@@ -518,6 +591,10 @@ function App() {
           timestampToMillis(item.recordedAt)
     )
 
+  // =====================================
+  // LOADING SCREEN
+  // =====================================
+
   if (loading) {
     return (
       <main className="app">
@@ -526,9 +603,15 @@ function App() {
     )
   }
 
+  // =====================================
+  // MAIN USER INTERFACE
+  // =====================================
+
   return (
     <main className="app">
+
       {/* NAVIGATION */}
+
       <nav className="navbar">
         <a className="brand" href="#">
           <span className="brand-icon">S</span>
@@ -538,6 +621,7 @@ function App() {
         {user ? (
           <div className="nav-links">
             <span>{user.email}</span>
+
             <button
               className="nav-button"
               onClick={handleLogout}
@@ -562,9 +646,12 @@ function App() {
 
       {!user ? (
         <>
+
           {/* HERO SECTION */}
+
           <section className="hero">
             <div className="hero-content">
+
               <div className="eyebrow">
                 <span className="live-dot" />
                 YOUR PERSONAL PHONE SECURITY SYSTEM
@@ -602,8 +689,10 @@ function App() {
               <div className="glow" />
 
               <div className="security-card">
+
                 <div className="card-top">
                   <span>DEVICE OVERVIEW</span>
+
                   <span className="status">
                     <i /> PROTECTED
                   </span>
@@ -612,6 +701,7 @@ function App() {
                 <div className="phone-art">
                   <div className="phone">
                     <div className="phone-camera" />
+
                     <div className="phone-screen">
                       <div className="screen-shield">◆</div>
                       <strong>SmartGuard</strong>
@@ -627,11 +717,13 @@ function App() {
                     <small>DEVICE STATUS</small>
                     <strong>Tracking enabled</strong>
                   </div>
+
                   <span className="tracking-dot" />
                 </div>
 
                 <div className="location-preview">
                   <span className="location-icon">⌖</span>
+
                   <div>
                     <small>LOCATION SERVICES</small>
                     <strong>Ready to locate your device</strong>
@@ -646,15 +738,18 @@ function App() {
           </section>
 
           {/* STATS */}
+
           <section className="stats">
             <div>
               <strong>24/7</strong>
               <span>Device monitoring support</span>
             </div>
+
             <div>
               <strong>GPS</strong>
               <span>Location tracking</span>
             </div>
+
             <div>
               <strong>Secure</strong>
               <span>Owner-only access</span>
@@ -662,19 +757,24 @@ function App() {
           </section>
 
           {/* FEATURES */}
+
           <section className="features" id="features">
             <div className="section-heading">
               <span>SMARTGUARD FEATURES</span>
+
               <h2>Stay connected to your device.</h2>
+
               <p>
                 Useful tools to help you find and monitor your phone.
               </p>
             </div>
 
             <div className="feature-grid">
+
               <article className="feature-card">
                 <div className="feature-icon">⌖</div>
                 <h3>Device Location</h3>
+
                 <p>
                   View the latest location received from your phone.
                 </p>
@@ -683,6 +783,7 @@ function App() {
               <article className="feature-card">
                 <div className="feature-icon">◷</div>
                 <h3>Location History</h3>
+
                 <p>
                   Review previously recorded location updates.
                 </p>
@@ -691,21 +792,28 @@ function App() {
               <article className="feature-card">
                 <div className="feature-icon">⬡</div>
                 <h3>Secure Access</h3>
+
                 <p>
                   Access your device through your authenticated account.
                 </p>
               </article>
+
             </div>
           </section>
 
           {/* LOGIN */}
+
           <section className="login-section" id="login">
             <div className="login-card">
+
               <div className="login-symbol">S</div>
+
               <span className="login-label">
                 WELCOME TO SMARTGUARD
               </span>
+
               <h2>Your device, one step away.</h2>
+
               <p>
                 Sign in to access your personal device dashboard.
               </p>
@@ -720,25 +828,40 @@ function App() {
               </button>
 
               {loginError && (
-                <p className="login-note">{loginError}</p>
+                <p className="login-note" role="alert">
+                  {loginError}
+                </p>
               )}
+
             </div>
           </section>
 
           {/* FOOTER */}
+
           <footer id="security">
             <a className="brand footer-brand" href="#">
               <span className="brand-icon">S</span>
               SmartGuard
             </a>
-            <span>Personal device security and recovery.</span>
+
+            <span>
+              Personal device security and recovery.
+            </span>
+
             <span>© 2026 SmartGuard</span>
           </footer>
+
         </>
       ) : (
-        /* DASHBOARD */
+
+        /* =====================================
+           DASHBOARD
+        ===================================== */
+
         <section className="smart-dashboard">
+
           <header className="dashboard-heading">
+
             <div>
               <span>SMARTGUARD CONTROL CENTER</span>
               <h1>GPS Tracking Dashboard</h1>
@@ -749,14 +872,24 @@ function App() {
               <span className="live-dot" />
               {dashboardStatus}
             </div>
+
           </header>
 
           {/* LOCATION AND DEVICE INFORMATION */}
+
           <section className="tracking-overview">
+
+            {/* CURRENT LOCATION */}
+
             <article className="live-location-card">
+
               <div className="panel-heading">
+
                 <div>
-                  <span className="panel-kicker">DEVICE LOCATION</span>
+                  <span className="panel-kicker">
+                    DEVICE LOCATION
+                  </span>
+
                   <h2>Current Location</h2>
                 </div>
 
@@ -767,14 +900,17 @@ function App() {
                       ? 'Last known'
                       : 'Waiting'}
                 </span>
+
               </div>
 
               {location ? (
                 <>
+
                   <div className="live-coordinate">
                     <span>
                       {Number(location.latitude).toFixed(6)}
                     </span>
+
                     <small>Latitude</small>
                   </div>
 
@@ -782,6 +918,7 @@ function App() {
                     <span>
                       {Number(location.longitude).toFixed(6)}
                     </span>
+
                     <small>Longitude</small>
                   </div>
 
@@ -791,7 +928,10 @@ function App() {
                       {' · '}
                       {accuracyLabel(location.accuracy)} accuracy
                     </span>
-                    <span>{formatTime(location.recordedAt)}</span>
+
+                    <span>
+                      {formatTime(location.recordedAt)}
+                    </span>
                   </div>
 
                   <p className="device-note" role="status">
@@ -808,15 +948,22 @@ function App() {
                   >
                     Open last recorded location
                   </a>
+
                 </>
               ) : (
+
                 <p className="empty-copy">
                   Waiting for your phone to send its first location.
                 </p>
+
               )}
+
             </article>
 
+            {/* DEVICE INFORMATION */}
+
             <article className="device-card">
+
               <div className="panel-heading">
                 <div>
                   <span className="panel-kicker">DEVICE</span>
@@ -825,44 +972,56 @@ function App() {
               </div>
 
               <dl className="device-details">
+
                 <div>
                   <dt>Account</dt>
                   <dd>{user.email}</dd>
                 </div>
+
                 <div>
                   <dt>Device ID</dt>
                   <dd>{deviceId || 'Not registered yet'}</dd>
                 </div>
+
                 <div>
                   <dt>Connection</dt>
                   <dd>{deviceOnlineStatus}</dd>
                 </div>
+
               </dl>
 
               <p className="device-note">
                 Location updates depend on the phone being powered on,
                 tracking enabled and network connectivity.
               </p>
+
             </article>
 
-            {/* DEVICE HEALTH DASHBOARD */}
+            {/* DEVICE HEALTH */}
+
             <article className="device-card health-card">
+
               <div className="panel-heading">
+
                 <div>
                   <span className="panel-kicker">
                     PHASE 2 · DEVICE HEALTH
                   </span>
+
                   <h2>Device Health &amp; Status</h2>
                 </div>
 
                 <span className="live-badge">
                   {deviceOnlineStatus}
                 </span>
+
               </div>
 
               <dl className="device-details">
+
                 <div>
                   <dt>Battery</dt>
+
                   <dd>
                     {deviceHealth &&
                     Number.isFinite(batteryValue) &&
@@ -874,6 +1033,7 @@ function App() {
 
                 <div>
                   <dt>GPS</dt>
+
                   <dd>
                     {healthValue(deviceHealth?.gpsEnabled)}
                   </dd>
@@ -881,6 +1041,7 @@ function App() {
 
                 <div>
                   <dt>Location permission</dt>
+
                   <dd>
                     {healthValue(
                       deviceHealth?.locationPermissionGranted
@@ -890,6 +1051,7 @@ function App() {
 
                 <div>
                   <dt>Network</dt>
+
                   <dd>
                     {deviceHealth?.networkConnected === true
                       ? 'Connected'
@@ -901,6 +1063,7 @@ function App() {
 
                 <div>
                   <dt>Network type</dt>
+
                   <dd>
                     {deviceHealth?.networkType || 'Unknown'}
                   </dd>
@@ -908,26 +1071,32 @@ function App() {
 
                 <div>
                   <dt>Last seen</dt>
+
                   <dd>
                     {healthLastSeenMillis === null
                       ? 'No health update received'
                       : formatTime(deviceHealth.lastSeenAt)}
                   </dd>
                 </div>
+
               </dl>
 
               <p className="device-note">
                 Online status is estimated from the last health update.
                 A stale update does not prove that the phone is powered off.
               </p>
+
             </article>
+
           </section>
 
           {/* HISTORY SUMMARY */}
+
           <section
             className="history-summary"
             aria-label="Location history summary"
           >
+
             <article>
               <span>Total records</span>
               <strong>{historyWithCoordinates.length}</strong>
@@ -936,11 +1105,13 @@ function App() {
 
             <article>
               <span>Latest location</span>
+
               <strong>
                 {latestHistory
                   ? `${latestHistory.latitude.toFixed(4)}, ${latestHistory.longitude.toFixed(4)}`
                   : 'Unavailable'}
               </strong>
+
               <small>
                 {latestHistory
                   ? formatTime(latestHistory.recordedAt)
@@ -950,16 +1121,19 @@ function App() {
 
             <article>
               <span>Best GPS accuracy</span>
+
               <strong>
                 {bestAccuracy === null
                   ? 'Unavailable'
                   : formatAccuracy(bestAccuracy)}
               </strong>
+
               <small>Lowest recorded accuracy value</small>
             </article>
 
             <article>
               <span>Last updated</span>
+
               <strong>
                 {latestHistory
                   ? formatTimestamp(
@@ -968,6 +1142,7 @@ function App() {
                     )
                   : 'Unavailable'}
               </strong>
+
               <small>
                 {latestHistory
                   ? formatTimestamp(
@@ -977,15 +1152,20 @@ function App() {
                   : 'No readings yet'}
               </small>
             </article>
+
           </section>
 
           {/* LOCATION HISTORY */}
+
           <section className="history-workspace">
+
             <div className="history-toolbar">
+
               <div>
                 <span className="panel-kicker">
                   LOCATION HISTORY
                 </span>
+
                 <h2>Recorded Route</h2>
               </div>
 
@@ -993,12 +1173,14 @@ function App() {
                 className="history-filters"
                 aria-label="Filter location history"
               >
+
                 {[
                   ['today', 'Today'],
                   ['yesterday', 'Yesterday'],
                   ['week', 'Last 7 days'],
                   ['all', 'All records']
                 ].map(([value, label]) => (
+
                   <button
                     type="button"
                     key={value}
@@ -1009,16 +1191,24 @@ function App() {
                   >
                     {label}
                   </button>
+
                 ))}
+
               </div>
+
             </div>
 
             <div className="tracking-content">
+
               {/* ROUTE MAP */}
+
               <article className="route-map-card">
+
                 <div className="map-header">
+
                   <div>
                     <h3>Route Map</h3>
+
                     <p>
                       {chronologicalHistory.length} points in selected range
                     </p>
@@ -1027,15 +1217,18 @@ function App() {
                   <span className="map-legend">
                     <i /> Recorded route
                   </span>
+
                 </div>
 
                 {mapPoints.length ? (
+
                   <MapContainer
                     center={mapPoints[0]}
                     zoom={13}
                     scrollWheelZoom
                     className="route-map"
                   >
+
                     <TileLayer
                       attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
                       url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
@@ -1044,6 +1237,7 @@ function App() {
                     <FitMapPoints points={mapPoints} />
 
                     {mapPoints.length > 1 && (
+
                       <Polyline
                         positions={mapPoints}
                         pathOptions={{
@@ -1052,9 +1246,11 @@ function App() {
                           opacity: 0.85
                         }}
                       />
+
                     )}
 
                     {chronologicalHistory.map((item) => (
+
                       <Marker
                         key={item.id}
                         position={[
@@ -1069,40 +1265,58 @@ function App() {
                             setSelectedHistoryId(item.id)
                         }}
                       >
+
                         <Popup>
                           {formatTime(item.recordedAt)}
                           <br />
                           Accuracy {formatAccuracy(item.accuracy)}
                         </Popup>
+
                       </Marker>
+
                     ))}
+
                   </MapContainer>
+
                 ) : (
+
                   <div className="map-empty">
                     No recorded points match this filter.
                   </div>
+
                 )}
+
               </article>
 
               {/* LOCATION TIMELINE */}
+
               <article className="history-timeline-card">
+
                 <div className="timeline-heading">
+
                   <div>
                     <h3>Location Timeline</h3>
                     <p>Oldest to newest</p>
                   </div>
+
                   <span>
                     {chronologicalHistory.length} records
                   </span>
+
                 </div>
 
                 {chronologicalHistory.length === 0 ? (
+
                   <p className="empty-copy">
                     No location history is available for this range.
                   </p>
+
                 ) : (
+
                   <div className="history-timeline">
+
                     {chronologicalHistory.map((item) => (
+
                       <div
                         role="button"
                         tabIndex={0}
@@ -1121,10 +1335,13 @@ function App() {
                           }
                         }}
                       >
+
                         <span className="timeline-node" />
 
                         <div className="timeline-content">
+
                           <div className="timeline-time">
+
                             <strong>
                               {formatTimestamp(
                                 item.recordedAt,
@@ -1138,9 +1355,11 @@ function App() {
                                 { timeStyle: 'short' }
                               )}
                             </span>
+
                           </div>
 
                           <div className="coordinate-grid">
+
                             <span>
                               <small>LAT</small>
                               {item.latitude.toFixed(6)}
@@ -1150,9 +1369,11 @@ function App() {
                               <small>LNG</small>
                               {item.longitude.toFixed(6)}
                             </span>
+
                           </div>
 
                           <div className="timeline-meta">
+
                             <span>
                               {formatAccuracy(item.accuracy)}
                               {' · '}
@@ -1173,17 +1394,29 @@ function App() {
                             >
                               View on Google Maps
                             </a>
+
                           </div>
+
                         </div>
+
                       </div>
+
                     ))}
+
                   </div>
+
                 )}
+
               </article>
+
             </div>
+
           </section>
+
         </section>
+
       )}
+
     </main>
   )
 }
