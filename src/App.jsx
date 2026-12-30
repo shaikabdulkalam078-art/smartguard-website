@@ -81,6 +81,29 @@ const validCoordinate = (value) =>
   value !== undefined &&
   Number.isFinite(Number(value))
 
+// Format GPS accuracy neatly.
+const formatAccuracy = (value) => {
+  const accuracy = Number(value)
+
+  return Number.isFinite(accuracy) && accuracy >= 0
+    ? `±${accuracy.toFixed(1)} m`
+    : 'Accuracy unavailable'
+}
+
+// Accuracy categories are approximate display guidance.
+const accuracyLabel = (value) => {
+  const accuracy = Number(value)
+
+  if (!Number.isFinite(accuracy) || accuracy < 0) {
+    return 'Unknown'
+  }
+
+  if (accuracy <= 20) return 'Good'
+  if (accuracy <= 100) return 'Moderate'
+
+  return 'Poor'
+}
+
 // Automatically adjust the map to show recorded locations.
 const FitMapPoints = ({ points }) => {
   const map = useMap()
@@ -122,6 +145,16 @@ function App() {
     useState('Checking device...')
   const [historyFilter, setHistoryFilter] = useState('all')
   const [selectedHistoryId, setSelectedHistoryId] = useState(null)
+  const [clockNow, setClockNow] = useState(Date.now())
+
+  // Refresh status calculations every 15 seconds.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setClockNow(Date.now())
+    }, 15000)
+
+    return () => window.clearInterval(timer)
+  }, [])
 
   // FIREBASE AUTHENTICATION
   useEffect(() => {
@@ -234,6 +267,10 @@ function App() {
           !userSnapshot.exists() ||
           !userSnapshot.data().deviceId
         ) {
+          setDeviceId(null)
+          setLocation(null)
+          setDeviceHealth(null)
+          setHistory([])
           setDashboardStatus(
             'Device registration is pending. Open SmartGuard on your phone and refresh this dashboard.'
           )
@@ -299,6 +336,7 @@ function App() {
           },
           (error) => {
             console.error('Device health listener failed:', error)
+
             if (active) setDeviceHealth(null)
           }
         )
@@ -360,13 +398,25 @@ function App() {
 
   const healthAgeMs = healthLastSeenMillis === null
     ? null
-    : Math.max(0, Date.now() - healthLastSeenMillis)
+    : Math.max(0, clockNow - healthLastSeenMillis)
 
   const deviceOnlineStatus = healthAgeMs === null
     ? 'Unknown'
     : healthAgeMs <= 3 * 60 * 1000
       ? 'Online'
       : 'Offline'
+
+  // Latest location freshness.
+  const locationLastUpdatedMillis =
+    timestampToMillis(location?.recordedAt)
+
+  const locationAgeMs = locationLastUpdatedMillis === null
+    ? null
+    : Math.max(0, clockNow - locationLastUpdatedMillis)
+
+  const locationIsRecent =
+    locationAgeMs !== null &&
+    locationAgeMs <= 3 * 60 * 1000
 
   const healthValue = (value) =>
     value === true
@@ -443,7 +493,9 @@ function App() {
 
   const accuracies = historyWithCoordinates
     .map((item) => Number(item.accuracy))
-    .filter((accuracy) => Number.isFinite(accuracy))
+    .filter((accuracy) =>
+      Number.isFinite(accuracy) && accuracy >= 0
+    )
 
   const bestAccuracy = accuracies.length
     ? Math.min(...accuracies)
@@ -704,10 +756,17 @@ function App() {
             <article className="live-location-card">
               <div className="panel-heading">
                 <div>
-                  <span className="panel-kicker">LIVE DEVICE</span>
+                  <span className="panel-kicker">DEVICE LOCATION</span>
                   <h2>Current Location</h2>
                 </div>
-                <span className="live-badge">Live</span>
+
+                <span className="live-badge">
+                  {locationIsRecent
+                    ? 'Live update'
+                    : location
+                      ? 'Last known'
+                      : 'Waiting'}
+                </span>
               </div>
 
               {location ? (
@@ -727,9 +786,19 @@ function App() {
                   </div>
 
                   <div className="live-meta">
-                    <span>Accuracy ±{location.accuracy} m</span>
+                    <span>
+                      {formatAccuracy(location.accuracy)}
+                      {' · '}
+                      {accuracyLabel(location.accuracy)} accuracy
+                    </span>
                     <span>{formatTime(location.recordedAt)}</span>
                   </div>
+
+                  <p className="device-note" role="status">
+                    {locationIsRecent
+                      ? 'A recent location update has been received.'
+                      : 'This is the last location saved. The phone has not sent a recent update; it may be offline or unable to report its location.'}
+                  </p>
 
                   <a
                     className="map-button"
@@ -737,7 +806,7 @@ function App() {
                     target="_blank"
                     rel="noreferrer"
                   >
-                    Open live location
+                    Open last recorded location
                   </a>
                 </>
               ) : (
@@ -766,7 +835,7 @@ function App() {
                 </div>
                 <div>
                   <dt>Connection</dt>
-                  <dd>{dashboardStatus}</dd>
+                  <dd>{deviceOnlineStatus}</dd>
                 </div>
               </dl>
 
@@ -796,7 +865,8 @@ function App() {
                   <dt>Battery</dt>
                   <dd>
                     {deviceHealth &&
-                    Number.isFinite(batteryValue)
+                    Number.isFinite(batteryValue) &&
+                    batteryValue >= 0
                       ? `${batteryValue}%`
                       : 'Unknown'}
                   </dd>
@@ -883,7 +953,7 @@ function App() {
               <strong>
                 {bestAccuracy === null
                   ? 'Unavailable'
-                  : `±${bestAccuracy} m`}
+                  : formatAccuracy(bestAccuracy)}
               </strong>
               <small>Lowest recorded accuracy value</small>
             </article>
@@ -1002,7 +1072,7 @@ function App() {
                         <Popup>
                           {formatTime(item.recordedAt)}
                           <br />
-                          Accuracy ±{item.accuracy} m
+                          Accuracy {formatAccuracy(item.accuracy)}
                         </Popup>
                       </Marker>
                     ))}
@@ -1046,6 +1116,7 @@ function App() {
                             event.key === 'Enter' ||
                             event.key === ' '
                           ) {
+                            event.preventDefault()
                             setSelectedHistoryId(item.id)
                           }
                         }}
@@ -1083,7 +1154,9 @@ function App() {
 
                           <div className="timeline-meta">
                             <span>
-                              ±{item.accuracy} m accuracy
+                              {formatAccuracy(item.accuracy)}
+                              {' · '}
+                              {accuracyLabel(item.accuracy)} accuracy
                             </span>
 
                             {isDuplicateReading(item) && (
