@@ -16,9 +16,10 @@ import L from 'leaflet'
 import { auth, googleProvider, db } from './firebase'
 
 import {
-  signInWithRedirect,
-  getRedirectResult,
+  signInWithPopup,
   onAuthStateChanged,
+  setPersistence,
+  browserLocalPersistence,
   signOut
 } from 'firebase/auth'
 
@@ -153,13 +154,22 @@ const getAuthErrorMessage = (error) => {
       return 'Network error. Check your internet connection and try again.'
 
     case 'auth/popup-blocked':
-      return 'The browser blocked the sign-in window. Please allow redirects and try again.'
+      return 'The browser blocked the Google sign-in popup. Allow popups or open SmartGuard in Chrome.'
+
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in was closed before completion. Please try again.'
+
+    case 'auth/cancelled-popup-request':
+      return 'A Google sign-in request is already running. Please try again.'
 
     case 'auth/too-many-requests':
       return 'Too many sign-in attempts. Please wait and try again.'
 
     case 'auth/invalid-api-key':
       return 'The Firebase API key is invalid. Check src/firebase.js.'
+
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using another sign-in method.'
 
     default:
       return error?.message || 'Google sign-in failed. Please try again.'
@@ -206,6 +216,11 @@ function App() {
     const unsubscribe = onAuthStateChanged(
       auth,
       (currentUser) => {
+        console.log(
+          'SmartGuard authentication state:',
+          currentUser ? currentUser.email : 'No signed-in user'
+        )
+
         setUser(currentUser)
         setLoading(false)
       },
@@ -220,49 +235,40 @@ function App() {
   }, [])
 
   // =====================================
-  // HANDLE GOOGLE REDIRECT RESULT
-  // =====================================
-
-  useEffect(() => {
-    let active = true
-
-    getRedirectResult(auth)
-      .then((result) => {
-        if (!active) return
-
-        if (result?.user) {
-          setUser(result.user)
-          setLoginError('')
-        }
-      })
-      .catch((error) => {
-        if (!active) return
-
-        console.error('Google redirect result error:', error)
-        setLoginError(getAuthErrorMessage(error))
-      })
-
-    return () => {
-      active = false
-    }
-  }, [])
-
-  // =====================================
-  // GOOGLE LOGIN - REDIRECT METHOD
+  // GOOGLE LOGIN - POPUP AUTHENTICATION
   // =====================================
 
   const handleGoogleLogin = async () => {
     try {
       setLoginError('')
 
+      await setPersistence(auth, browserLocalPersistence)
+
       googleProvider.setCustomParameters({
         prompt: 'select_account'
       })
 
-      await signInWithRedirect(auth, googleProvider)
+      const result = await signInWithPopup(
+        auth,
+        googleProvider
+      )
+
+      if (result?.user) {
+        console.log(
+          'SmartGuard Google login successful:',
+          result.user.email
+        )
+
+        setUser(result.user)
+        setLoginError('')
+      }
 
     } catch (error) {
-      console.error('Google login failed:', error)
+      console.error(
+        'SmartGuard Google login failed:',
+        error
+      )
+
       setLoginError(getAuthErrorMessage(error))
     }
   }
@@ -364,7 +370,10 @@ function App() {
           },
           (error) => {
             console.error('Location listener failed:', error)
-            setDashboardStatus('Unable to load device location')
+
+            if (active) {
+              setDashboardStatus('Unable to load device location')
+            }
           }
         )
 
@@ -429,9 +438,9 @@ function App() {
       } catch (error) {
         console.error('Device loading failed:', error)
 
-        setDashboardStatus(
-          'Error connecting to Firebase'
-        )
+        if (active) {
+          setDashboardStatus('Error connecting to Firebase')
+        }
       }
     }
 
